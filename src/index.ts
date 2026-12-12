@@ -5,19 +5,46 @@ import { Env } from "./telegram";
 
 const app = new Hono<{ Bindings: Env }>();
 
-// Health check
+function formatError(context: string, err: unknown) {
+  if (err instanceof Error) {
+    console.error(
+      `\n=== ❌ TRACEBACK [${context}] ===\nMessage: ${err.message}\nStack:\n${err.stack}\n==============================`,
+    );
+  } else {
+    console.error(
+      `\n=== ❌ ERROR [${context}] ===\n`,
+      err,
+      "\n==============================",
+    );
+  }
+}
+
 app.get("/", (c) => c.text("Bot Danh The Cloudflare Worker is running."));
 
-// Endpoint nhận Webhook từ Telegram
 app.post("/webhook", async (c) => {
   const secretHeader = c.req.header("X-Telegram-Bot-Api-Secret-Token");
   if (c.env.WEBHOOK_SECRET && secretHeader !== c.env.WEBHOOK_SECRET) {
+    console.error("[webhook] 401 Unauthorized - Secret token không khớp");
     return c.json({ ok: false, error: "Unauthorized" }, 401);
   }
 
   const update = await c.req.json();
-  // Đưa vào waitUntil để trả HTTP 200 ngay cho Telegram, tránh Telegram retry khi D1 xử lý
-  c.executionCtx.waitUntil(handleUpdate(c.env, update));
+  console.log(
+    "[webhook] Nhận update_id:",
+    update?.update_id,
+    "chat_id:",
+    update?.message?.chat?.id ??
+      update?.callback_query?.message?.chat?.id ??
+      "N/A",
+    "text:",
+    update?.message?.text ?? update?.callback_query?.data ?? "N/A",
+  );
+
+  c.executionCtx.waitUntil(
+    handleUpdate(c.env, update).catch((err) =>
+      formatError("handleUpdate", err),
+    ),
+  );
 
   return c.json({ ok: true });
 });
@@ -29,6 +56,10 @@ export default {
     env: Env,
     ctx: ExecutionContext,
   ) {
-    ctx.waitUntil(handleCron(env, controller.cron));
+    ctx.waitUntil(
+      handleCron(env, controller.cron).catch((err) =>
+        formatError(`cron:${controller.cron}`, err),
+      ),
+    );
   },
 };

@@ -10,17 +10,43 @@ export async function callTg(
   method: string,
   payload: Record<string, unknown>,
 ) {
+  if (!token) {
+    console.error(`[callTg:${method}] BOT_TOKEN bị thiếu hoặc rỗng!`);
+    return { ok: false, description: "Missing BOT_TOKEN" };
+  }
+
   const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
-  return res.json() as Promise<{
+
+  const rawText = await res.text();
+  let parsed: {
     ok: boolean;
     result?: any;
     description?: string;
     error_code?: number;
-  }>;
+  };
+
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    console.error(
+      `[callTg:${method}] HTTP ${res.status} - Không parse được JSON:`,
+      rawText,
+    );
+    return { ok: false, description: rawText, error_code: res.status };
+  }
+
+  if (!res.ok || !parsed.ok) {
+    console.error(
+      `[callTg:${method}] Thất bại (HTTP ${res.status}):`,
+      JSON.stringify(parsed),
+    );
+  }
+
+  return parsed;
 }
 
 export function escapeHtml(str: string): string {
@@ -35,7 +61,6 @@ export function nowSec(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-// Lấy thông tin ngày/tháng hiện tại theo múi giờ Việt Nam (UTC+7)
 export function getVnTimeInfo(unixSec = nowSec()) {
   const vnDate = new Date((unixSec + 7 * 3600) * 1000);
   const year = vnDate.getUTCFullYear();
