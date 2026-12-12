@@ -1,0 +1,18 @@
+name = "bot-danh-the-worker"
+main = "src/index.ts"
+compatibility_date = "2024-11-27"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "bot-danhthe-db"
+database_id = "THAY_DATABASE_ID_CUA_BAN_VAO_DAY"
+
+[vars]
+AUTO_CONFIRM_USER_ID = "0" # Thay bằng ID đặc biệt nếu cần tự duyệt ngay, để "0" nếu tắt
+
+[triggers]
+crons = [
+  "* * * * *",       # Quét pending quá 3p, cảnh báo 30s, lố giờ mỗi phút
+  "50 0,12 * * *",   # Giao ca lúc 07:50 và 19:50 giờ VN
+  "0 1 1 * *"        # Báo cáo tổng kết tháng trước & xóa dữ liệu cũ lúc 08:00 ngày 01 hàng tháng
+]

@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+.dev.vars
+*.log
+bot_data.json
+bot_logs.txt
+packages/
+__pycache__/
