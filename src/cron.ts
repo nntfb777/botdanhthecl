@@ -218,55 +218,65 @@ async function runMonthlyReportAndCleanup(env: Env) {
   }>();
 
   for (const g of groups || []) {
-    const { results: rows } = await env.DB.prepare(
-      `SELECT user_id, user_name, COUNT(*) as total
-       FROM overtime_logs
-       WHERE chat_id = ?1 AND month_key = ?2
-       GROUP BY user_id, user_name`,
-    )
-      .bind(g.chat_id, prevMonthKey)
-      .all<{ user_id: number; user_name: string; total: number }>();
+    try {
+      const { results: rows } = await env.DB.prepare(
+        `SELECT user_id, user_name, COUNT(*) as total
+         FROM overtime_logs
+         WHERE chat_id = ?1 AND month_key = ?2
+         GROUP BY user_id, user_name`,
+      )
+        .bind(g.chat_id, prevMonthKey)
+        .all<{ user_id: number; user_name: string; total: number }>();
 
-    let text: string;
-    if (!rows || rows.length === 0) {
-      text = `🎉 Tháng ${Number(prevMonth)}/${prevYear} chưa có ai bị ghi nhận lố giờ.`;
-    } else {
-      const byUser = new Map<
-        string,
-        { total: number; names: Map<string, number> }
-      >();
-      for (const r of rows) {
-        const key = String(r.user_id);
-        const entry = byUser.get(key) || {
-          total: 0,
-          names: new Map<string, number>(),
-        };
-        entry.total += r.total;
-        entry.names.set(
-          r.user_name,
-          (entry.names.get(r.user_name) || 0) + r.total,
+      let text: string;
+      if (!rows || rows.length === 0) {
+        text = `🎉 Tháng ${Number(prevMonth)}/${prevYear} chưa có ai bị ghi nhận lố giờ.`;
+      } else {
+        const byUser = new Map<
+          string,
+          { total: number; names: Map<string, number> }
+        >();
+        for (const r of rows) {
+          const key = String(r.user_id);
+          const entry = byUser.get(key) || {
+            total: 0,
+            names: new Map<string, number>(),
+          };
+          entry.total += r.total;
+          entry.names.set(
+            r.user_name,
+            (entry.names.get(r.user_name) || 0) + r.total,
+          );
+          byUser.set(key, entry);
+        }
+
+        const title = g.title || "Nhóm";
+        text = `📊 Thống kê số lần lố giờ trong tháng ${Number(prevMonth)}/${prevYear} của ${title}\n\n`;
+        const sorted = Array.from(byUser.entries()).sort(
+          (a, b) => b[1].total - a[1].total,
         );
-        byUser.set(key, entry);
+        sorted.forEach(([uidStr, entry], idx) => {
+          const rank = idx + 1;
+          const icon =
+            rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : "🔹";
+          const currentName =
+            Array.from(entry.names.keys())[0] || `ID ${uidStr}`;
+          text += `${icon} ${currentName}: ${entry.total} lần\n`;
+        });
       }
 
-      const title = g.title || "Nhóm";
-      text = `📊 Thống kê số lần lố giờ trong tháng ${Number(prevMonth)}/${prevYear} của ${title}\n\n`;
-      const sorted = Array.from(byUser.entries()).sort(
-        (a, b) => b[1].total - a[1].total,
-      );
-      sorted.forEach(([uidStr, entry], idx) => {
-        const rank = idx + 1;
-        const icon =
-          rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : "🔹";
-        const currentName = Array.from(entry.names.keys())[0] || `ID ${uidStr}`;
-        text += `${icon} ${currentName}: ${entry.total} lần\n`;
+      const res = await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: g.chat_id,
+        text,
       });
+      if (!res.ok && res.error_code === 403) {
+        await env.DB.prepare(`DELETE FROM groups WHERE chat_id = ?1`)
+          .bind(g.chat_id)
+          .run();
+      }
+    } catch (err) {
+      console.error(`[monthlyReport] Lỗi ở chat_id=${g.chat_id}:`, err);
     }
-
-    await callTg(env.BOT_TOKEN, "sendMessage", {
-      chat_id: g.chat_id,
-      text,
-    });
   }
 
   await env.DB.prepare(`DELETE FROM overtime_logs WHERE month_key = ?1`)

@@ -384,6 +384,103 @@ async function handleMessage(env: Env, msg: any) {
     return;
   }
 
+  // /xoalog (admin nhóm reply tin nhắn báo lố giờ để xóa log tương ứng trên D1)
+  if (cmd === "xoalog") {
+    const allowed = await isGroupAdmin(env.BOT_TOKEN, chatId, userId);
+    if (!allowed) {
+      await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        text: "❌ Chỉ admin nhóm mới có thể xóa log lố giờ.",
+      });
+      return;
+    }
+
+    const replyText: string | undefined = msg.reply_to_message?.text;
+    const isFromBot = Boolean(msg.reply_to_message?.from?.is_bot);
+    if (!replyText || !isFromBot) {
+      await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        text: "⚠️ Hãy trả lời (reply) trực tiếp vào tin nhắn báo lố giờ của bot rồi gõ /xoalog.",
+      });
+      return;
+    }
+
+    const parsed = parseOvertimeReplyText(replyText);
+    if (!parsed.userName) {
+      await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        text: "❌ Không nhận diện được thông tin lố giờ từ tin nhắn được trả lời.",
+      });
+      return;
+    }
+
+    let target: {
+      id: number;
+      user_name: string;
+      card_minutes: number;
+      actual_minutes: number;
+      month_key: string;
+    } | null = null;
+
+    if (parsed.cardMinutes !== null) {
+      target = await env.DB.prepare(
+        `SELECT id, user_name, card_minutes, actual_minutes, month_key
+         FROM overtime_logs
+         WHERE chat_id = ?1 AND user_name = ?2 AND card_minutes = ?3
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+      )
+        .bind(chatId, parsed.userName, parsed.cardMinutes)
+        .first();
+    } else if (parsed.actualMinutes !== null) {
+      target = await env.DB.prepare(
+        `SELECT id, user_name, card_minutes, actual_minutes, month_key
+         FROM overtime_logs
+         WHERE chat_id = ?1 AND user_name = ?2 AND actual_minutes = ?3
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+      )
+        .bind(chatId, parsed.userName, parsed.actualMinutes)
+        .first();
+    }
+
+    if (!target) {
+      target = await env.DB.prepare(
+        `SELECT id, user_name, card_minutes, actual_minutes, month_key
+         FROM overtime_logs
+         WHERE chat_id = ?1 AND user_name = ?2
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1`,
+      )
+        .bind(chatId, parsed.userName)
+        .first();
+    }
+
+    if (!target) {
+      await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        text: `⚠️ Không tìm thấy bản ghi lố giờ nào của ${parsed.userName} trong nhóm này trên DB.`,
+      });
+      return;
+    }
+
+    await env.DB.prepare(
+      `DELETE FROM overtime_logs WHERE id = ?1 AND chat_id = ?2`,
+    )
+      .bind(target.id, chatId)
+      .run();
+
+    await callTg(env.BOT_TOKEN, "sendMessage", {
+      chat_id: chatId,
+      reply_to_message_id: msg.message_id,
+      text: `✅ Đã xóa log lố giờ của ${target.user_name} (thẻ ${target.card_minutes}p / vắng ${target.actual_minutes}p, ${target.month_key}).`,
+    });
+    return;
+  }
   // /log
   if (cmd === "log") {
     const { month, year, monthKey } = getVnTimeInfo();
@@ -581,4 +678,50 @@ export async function buildStat(
     text += `${i + 1}. ${row.user_name} | 5': ${row.card_5} | 10': ${row.card_10} | 30': ${row.card_30}\n`;
   });
   return text;
+}
+async function isGroupAdmin(
+  token: string,
+  chatId: number,
+  userId: number,
+): Promise<boolean> {
+  const res = await callTg(token, "getChatMember", {
+    chat_id: chatId,
+    user_id: userId,
+  });
+  const status = res?.result?.status;
+  return Boolean(
+    res?.ok && (status === "creator" || status === "administrator"),
+  );
+}
+
+function parseOvertimeReplyText(replyText: string): {
+  userName: string | null;
+  cardMinutes: number | null;
+  actualMinutes: number | null;
+} {
+  // Dạng 1 (cron): 🚨 Tổ trưởng ơi! 👤 <name> (🎫 Thẻ : <card> phút) đã lố giờ 5 phút rồi nè!
+  const cronMatch = replyText.match(
+    /👤\s*(.+?)\s*\(🎫\s*Thẻ\s*:\s*(\d+)\s*phút\)/,
+  );
+  if (cronMatch) {
+    return {
+      userName: cronMatch[1].trim(),
+      cardMinutes: Number(cronMatch[2]),
+      actualMinutes: null,
+    };
+  }
+
+  // Dạng 2 (/ok): 🚨 Tổ trưởng ơi! <name> đã vắng mặt <minutes> phút. Lố giờ rồi mới /ok nè!!!
+  const okMatch = replyText.match(
+    /Tổ trưởng ơi!\s*(.+?)\s*đã vắng mặt\s*(\d+)\s*phút/i,
+  );
+  if (okMatch) {
+    return {
+      userName: okMatch[1].trim(),
+      cardMinutes: null,
+      actualMinutes: Number(okMatch[2]),
+    };
+  }
+
+  return { userName: null, cardMinutes: null, actualMinutes: null };
 }
