@@ -70,7 +70,6 @@ export async function handleUpdate(env: Env, update: any) {
 
 async function handleMessage(env: Env, msg: any) {
   if (!msg.text || !msg.from || msg.from.is_bot) return;
-  if (!["group", "supergroup"].includes(msg.chat.type)) return;
 
   const chatId: number = msg.chat.id;
   const userId: number = msg.from.id;
