@@ -5,14 +5,14 @@ import { Env } from "./telegram";
 
 const app = new Hono<{ Bindings: Env }>();
 
-function formatError(context: string, err: unknown) {
+function logTraceback(scope: string, err: unknown) {
   if (err instanceof Error) {
     console.error(
-      `\n=== ❌ TRACEBACK [${context}] ===\nMessage: ${err.message}\nStack:\n${err.stack}\n==============================`,
+      `\n=== ❌ TRACEBACK [${scope}] ===\n${err.message}\n${err.stack}\n==============================`,
     );
   } else {
     console.error(
-      `\n=== ❌ ERROR [${context}] ===\n`,
+      `\n=== ❌ ERROR [${scope}] ===\n`,
       err,
       "\n==============================",
     );
@@ -24,13 +24,13 @@ app.get("/", (c) => c.text("Bot Danh The Cloudflare Worker is running."));
 app.post("/webhook", async (c) => {
   const secretHeader = c.req.header("X-Telegram-Bot-Api-Secret-Token");
   if (c.env.WEBHOOK_SECRET && secretHeader !== c.env.WEBHOOK_SECRET) {
-    console.error("[webhook] 401 Unauthorized - Secret token không khớp");
+    console.error("[webhook] 401 Unauthorized");
     return c.json({ ok: false, error: "Unauthorized" }, 401);
   }
 
   const update = await c.req.json();
   console.log(
-    "[webhook] Nhận update_id:",
+    "[webhook] update_id:",
     update?.update_id,
     "chat_id:",
     update?.message?.chat?.id ??
@@ -42,7 +42,7 @@ app.post("/webhook", async (c) => {
 
   c.executionCtx.waitUntil(
     handleUpdate(c.env, update).catch((err) =>
-      formatError("handleUpdate", err),
+      logTraceback("handleUpdate", err),
     ),
   );
 
@@ -58,7 +58,7 @@ export default {
   ) {
     ctx.waitUntil(
       handleCron(env, controller.cron).catch((err) =>
-        formatError(`cron:${controller.cron}`, err),
+        logTraceback(`cron:${controller.cron}`, err),
       ),
     );
   },

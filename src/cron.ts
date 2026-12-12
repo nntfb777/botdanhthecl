@@ -1,195 +1,274 @@
-import { buildMonthlyOvertimeReport } from "./handlers";
-import { Env, callTg, getVnTimeInfo, mentionHtml, nowSec } from "./telegram";
+import { buildStat } from "./handlers";
+import {
+  Env,
+  LIMIT_AFTER,
+  WARNING_BEFORE,
+  callTg,
+  elapsedMinutes,
+  getVnTimeInfo,
+  nowSec,
+} from "./telegram";
 
 export async function handleCron(env: Env, cronExpr: string) {
   if (cronExpr === "* * * * *") {
-    await checkActiveAndPendingSessions(env);
+    await scanOvertimeAndPending(env);
   } else if (cronExpr === "50 0,12 * * *") {
-    await runShiftSummaryAndReset(env);
+    await runShift(env);
   } else if (cronExpr === "0 1 1 * *") {
     await runMonthlyReportAndCleanup(env);
   }
 }
 
-// 1. Chạy mỗi phút: Xử lý pending hết hạn 3p, nhắc nhở sắp hết giờ, chốt lố giờ quá 5p
-async function checkActiveAndPendingSessions(env: Env) {
+async function scanOvertimeAndPending(env: Env) {
   const ts = nowSec();
-  const { monthKey } = getVnTimeInfo(ts);
+  const autoConfirmId = Number(env.AUTO_CONFIRM_USER_ID || "5701226040");
 
-  // A. Xóa các yêu cầu PENDING quá 3 phút (180 giây)
+  // 1. Xử lý pending quá 180s (3 phút), giữ nguyên cơ chế AUTO_CONFIRM_USER_ID
   const { results: expiredPending } = await env.DB.prepare(
-    `SELECT chat_id, user_id, user_name, reply_message_id
-     FROM active_sessions WHERE status = 'PENDING' AND (?1 - created_at) >= 180`,
+    `SELECT chat_id, user_id, user_name, card_minutes, is_force, reply_chat_id, reply_message_id, command_message_id
+     FROM active_sessions
+     WHERE status = 'PENDING' AND (?1 - created_at) >= 180`,
   )
     .bind(ts)
     .all<{
       chat_id: number;
       user_id: number;
       user_name: string;
+      card_minutes: number;
+      is_force: number;
+      reply_chat_id: number | null;
       reply_message_id: number | null;
+      command_message_id: number | null;
     }>();
 
-  for (const item of expiredPending || []) {
-    await env.DB.prepare(
-      `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
-    )
-      .bind(item.chat_id, item.user_id)
-      .run();
-
-    if (item.reply_message_id) {
-      await callTg(env.BOT_TOKEN, "editMessageText", {
-        chat_id: item.chat_id,
-        message_id: item.reply_message_id,
-        parse_mode: "HTML",
-        text: `⌛ Yêu cầu xin ra ngoài của ${mentionHtml(item.user_id, item.user_name)} đã tự hủy do quá 3 phút chưa duyệt.`,
-      });
-    }
-  }
-
-  // B. Quét các phiên ACTIVE đang ở ngoài
-  const { results: activeList } = await env.DB.prepare(
-    `SELECT chat_id, user_id, user_name, card_minutes, warned, started_at
-     FROM active_sessions WHERE status = 'ACTIVE'`,
-  ).all<{
-    chat_id: number;
-    user_id: number;
-    user_name: string;
-    card_minutes: number;
-    warned: number;
-    started_at: number;
-  }>();
-
-  for (const s of activeList || []) {
-    const elapsedSec = ts - s.started_at;
-    const allowedSec = s.card_minutes * 60;
-    const remainingSec = allowedSec - elapsedSec;
-
-    // Quá giờ thẻ + 5 phút ân hạn -> Tự động chốt lố giờ và giải phóng slot
-    if (elapsedSec >= allowedSec + 300) {
-      const actualMinutes = Math.ceil(elapsedSec / 60);
+  for (const p of expiredPending || []) {
+    if (p.user_id === autoConfirmId) {
+      const col =
+        p.card_minutes === 5
+          ? "card_5"
+          : p.card_minutes === 10
+            ? "card_10"
+            : "card_30";
       await env.DB.batch([
         env.DB.prepare(
-          `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
-        ).bind(s.chat_id, s.user_id),
+          `UPDATE active_sessions
+             SET status = 'ACTIVE', warned = 0, started_at = ?1
+             WHERE chat_id = ?2 AND user_id = ?3`,
+        ).bind(ts, p.chat_id, p.user_id),
         env.DB.prepare(
-          `INSERT INTO overtime_logs (chat_id, user_id, user_name, card_minutes, actual_minutes, month_key, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-        ).bind(
-          s.chat_id,
-          s.user_id,
-          s.user_name,
-          s.card_minutes,
-          actualMinutes,
-          monthKey,
-          ts,
-        ),
+          `INSERT INTO shift_stats (chat_id, user_id, user_name, ${col}, total)
+             VALUES (?1, ?2, ?3, 1, 1)
+             ON CONFLICT(chat_id, user_id) DO UPDATE SET
+               user_name = ?3,
+               ${col} = ${col} + 1,
+               total = total + 1`,
+        ).bind(p.chat_id, p.user_id, p.user_name),
       ]);
 
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: s.chat_id,
-        parse_mode: "HTML",
-        text: `🚨 <b>CẢNH BÁO LỐ GIỜ QUÁ 5 PHÚT!</b>\n👤 Nhân viên: ${mentionHtml(s.user_id, s.user_name)}\n🎫 Thẻ <b>${s.card_minutes}p</b> nhưng đã đi <b>${actualMinutes}p</b> chưa <code>/ok</code>.\n⚠️ Hệ thống đã tự thu hồi thẻ và ghi nhận vi phạm!`,
-      });
+      if (p.reply_message_id) {
+        await callTg(env.BOT_TOKEN, "editMessageText", {
+          chat_id: p.chat_id,
+          message_id: p.reply_message_id,
+          text: ` ${p.user_name} có thời gian ${p.card_minutes} phút - Đã xác nhận.`,
+        });
+      }
       continue;
     }
 
-    // Còn <= 60 giây (hoặc đã lố nhẹ chưa quá 5p) và chưa cảnh báo -> Nhắc nhở 1 lần
-    if (remainingSec <= 60 && s.warned === 0) {
+    await env.DB.prepare(
+      `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
+    )
+      .bind(p.chat_id, p.user_id)
+      .run();
+
+    if (p.reply_message_id) {
+      await callTg(env.BOT_TOKEN, "editMessageText", {
+        chat_id: p.chat_id,
+        message_id: p.reply_message_id,
+        text: `❌ ${p.user_name} không xác nhận trong vòng 3 phút.\nYêu cầu đã tự động bị hủy.`,
+      });
+    }
+
+    await callTg(env.BOT_TOKEN, "sendMessage", {
+      chat_id: p.chat_id,
+      text: `⚠️ ${p.user_name} đã quá 3 phút nhưng chưa xác nhận bắt đầu.\nYêu cầu đã tự động hủy.`,
+      ...(p.command_message_id
+        ? { reply_to_message_id: p.command_message_id }
+        : {}),
+    });
+  }
+
+  // 2. Quét user ACTIVE: cảnh báo trước 0.5 phút (30s) và lố giờ sau card + 5 phút
+  const { results: activeUsers } = await env.DB.prepare(
+    `SELECT chat_id, user_id, user_name, card_minutes, warned, reply_chat_id, reply_message_id, started_at
+     FROM active_sessions
+     WHERE status = 'ACTIVE' AND started_at IS NOT NULL`,
+  )
+    .bind()
+    .all<{
+      chat_id: number;
+      user_id: number;
+      user_name: string;
+      card_minutes: number;
+      warned: number;
+      reply_chat_id: number | null;
+      reply_message_id: number | null;
+      started_at: number;
+    }>();
+
+  const { monthKey } = getVnTimeInfo(ts);
+
+  for (const u of activeUsers || []) {
+    const elapsed = elapsedMinutes(u.started_at, ts);
+    const limit = u.card_minutes + LIMIT_AFTER;
+    const warningTime = u.card_minutes - WARNING_BEFORE;
+    const targetChatId = u.reply_chat_id ?? u.chat_id;
+
+    if (u.warned === 0 && elapsed >= warningTime) {
+      const warnRes = await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: targetChatId,
+        ...(u.reply_message_id
+          ? { reply_to_message_id: u.reply_message_id }
+          : {}),
+        text: `[${u.user_name}](tg://user?id=${u.user_id}) còn 30 giây nữa sẽ lố giờ.\nNhớ đánh thẻ /ok nhé.`,
+        parse_mode: "Markdown",
+      });
+      if (!warnRes.ok && warnRes.error_code === 403) {
+        await env.DB.prepare(`DELETE FROM groups WHERE chat_id = ?1`)
+          .bind(u.chat_id)
+          .run();
+      }
       await env.DB.prepare(
         `UPDATE active_sessions SET warned = 1 WHERE chat_id = ?1 AND user_id = ?2`,
       )
-        .bind(s.chat_id, s.user_id)
+        .bind(u.chat_id, u.user_id)
         .run();
+    }
 
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: s.chat_id,
-        parse_mode: "HTML",
-        text: `⏰ Nhắc nhở ${mentionHtml(s.user_id, s.user_name)}: Thẻ <b>${s.card_minutes} phút</b> của bạn sắp/đã hết giờ, vui lòng quay lại vị trí và gõ <code>/ok</code>!`,
+    if (elapsed > limit) {
+      await env.DB.batch([
+        env.DB.prepare(
+          `INSERT INTO overtime_logs (chat_id, user_id, user_name, card_minutes, actual_minutes, month_key, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
+        ).bind(
+          u.chat_id,
+          u.user_id,
+          u.user_name,
+          u.card_minutes,
+          elapsed,
+          monthKey,
+          ts,
+        ),
+        env.DB.prepare(
+          `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
+        ).bind(u.chat_id, u.user_id),
+      ]);
+
+      const otRes = await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: targetChatId,
+        ...(u.reply_message_id
+          ? { reply_to_message_id: u.reply_message_id }
+          : {}),
+        text: `🚨 Tổ trưởng ơi! 👤 ${u.user_name} (🎫 Thẻ : ${u.card_minutes} phút) đã lố giờ 5 phút rồi nè!`,
       });
+      if (!otRes.ok && otRes.error_code === 403) {
+        await env.DB.prepare(`DELETE FROM groups WHERE chat_id = ?1`)
+          .bind(u.chat_id)
+          .run();
+      }
     }
   }
 }
 
-// 2. Chạy lúc 07:50 và 19:50 giờ VN: Gửi thống kê ca cho từng nhóm & reset shift_stats
-async function runShiftSummaryAndReset(env: Env) {
-  const { timeStr } = getVnTimeInfo();
-  const shiftLabel = timeStr.startsWith("07")
-    ? "CA ĐÊM (20:00 - 08:00)"
-    : "CA NGÀY (08:00 - 20:00)";
-
+async function runShift(env: Env) {
   const { results: groups } = await env.DB.prepare(
     `SELECT chat_id FROM groups`,
   ).all<{ chat_id: number }>();
 
   for (const g of groups || []) {
-    const { results: stats } = await env.DB.prepare(
-      `SELECT user_id, user_name, card_5, card_10, card_30, total
-       FROM shift_stats WHERE chat_id = ?1 ORDER BY total DESC`,
-    )
-      .bind(g.chat_id)
-      .all<{
-        user_id: number;
-        user_name: string;
-        card_5: number;
-        card_10: number;
-        card_30: number;
-        total: number;
-      }>();
-
-    if (!stats || stats.length === 0) continue;
-
-    const lines = stats.map(
-      (st, idx) =>
-        `${idx + 1}. ${mentionHtml(st.user_id, st.user_name)}: <b>${st.total} lượt</b> (5p: ${st.card_5} | 10p: ${st.card_10} | 30p: ${st.card_30})`,
-    );
-
+    const text = await buildStat(env.DB, g.chat_id);
     const res = await callTg(env.BOT_TOKEN, "sendMessage", {
       chat_id: g.chat_id,
-      parse_mode: "HTML",
-      text: `📊 <b>TỔNG KẾT ĐÁNH THẺ ${shiftLabel}</b>\n\n${lines.join("\n")}`,
+      text,
     });
-
-    // Nếu bot bị kick khỏi nhóm (403), tự động dọn nhóm khỏi DB
     if (!res.ok && res.error_code === 403) {
-      await env.DB.batch([
-        env.DB.prepare(`DELETE FROM groups WHERE chat_id = ?1`).bind(g.chat_id),
-        env.DB.prepare(`DELETE FROM active_sessions WHERE chat_id = ?1`).bind(
-          g.chat_id,
-        ),
-        env.DB.prepare(`DELETE FROM shift_stats WHERE chat_id = ?1`).bind(
-          g.chat_id,
-        ),
-      ]);
+      await env.DB.prepare(`DELETE FROM groups WHERE chat_id = ?1`)
+        .bind(g.chat_id)
+        .run();
     }
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM active_sessions WHERE chat_id = ?1`).bind(
+        g.chat_id,
+      ),
+      env.DB.prepare(`DELETE FROM shift_stats WHERE chat_id = ?1`).bind(
+        g.chat_id,
+      ),
+    ]);
   }
-
-  // Xóa toàn bộ thống kê ca cũ để bắt đầu ca mới
-  await env.DB.prepare(`DELETE FROM shift_stats`).run();
 }
 
-// 3. Chạy lúc 08:00 sáng ngày 01 hàng tháng (giờ VN): Báo cáo tháng trước & xóa dữ liệu tháng trước
 async function runMonthlyReportAndCleanup(env: Env) {
   const { prevMonthKey } = getVnTimeInfo();
+  const [prevYear, prevMonth] = prevMonthKey.split("-");
   const { results: groups } = await env.DB.prepare(
-    `SELECT chat_id FROM groups`,
-  ).all<{ chat_id: number }>();
+    `SELECT chat_id, title FROM groups`,
+  ).all<{
+    chat_id: number;
+    title: string | null;
+  }>();
 
   for (const g of groups || []) {
-    const reportText = await buildMonthlyOvertimeReport(
-      env.DB,
-      g.chat_id,
-      prevMonthKey,
-      `📅 <b>BÁO CÁO TỔNG KẾT LỐ GIỜ THÁNG ${prevMonthKey}</b>`,
-    );
+    const { results: rows } = await env.DB.prepare(
+      `SELECT user_id, user_name, COUNT(*) as total
+       FROM overtime_logs
+       WHERE chat_id = ?1 AND month_key = ?2
+       GROUP BY user_id, user_name`,
+    )
+      .bind(g.chat_id, prevMonthKey)
+      .all<{ user_id: number; user_name: string; total: number }>();
+
+    let text: string;
+    if (!rows || rows.length === 0) {
+      text = `🎉 Tháng ${Number(prevMonth)}/${prevYear} chưa có ai bị ghi nhận lố giờ.`;
+    } else {
+      const byUser = new Map<
+        string,
+        { total: number; names: Map<string, number> }
+      >();
+      for (const r of rows) {
+        const key = String(r.user_id);
+        const entry = byUser.get(key) || {
+          total: 0,
+          names: new Map<string, number>(),
+        };
+        entry.total += r.total;
+        entry.names.set(
+          r.user_name,
+          (entry.names.get(r.user_name) || 0) + r.total,
+        );
+        byUser.set(key, entry);
+      }
+
+      const title = g.title || "Nhóm";
+      text = `📊 Thống kê số lần lố giờ trong tháng ${Number(prevMonth)}/${prevYear} của ${title}\n\n`;
+      const sorted = Array.from(byUser.entries()).sort(
+        (a, b) => b[1].total - a[1].total,
+      );
+      sorted.forEach(([uidStr, entry], idx) => {
+        const rank = idx + 1;
+        const icon =
+          rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : "🔹";
+        const currentName = Array.from(entry.names.keys())[0] || `ID ${uidStr}`;
+        text += `${icon} ${currentName}: ${entry.total} lần\n`;
+      });
+    }
 
     await callTg(env.BOT_TOKEN, "sendMessage", {
       chat_id: g.chat_id,
-      parse_mode: "HTML",
-      text: `${reportText}\n\n🧹 <i>Dữ liệu lố giờ tháng ${prevMonthKey} đã được tự động dọn dẹp để bắt đầu chu kỳ mới.</i>`,
+      text,
     });
   }
 
-  // Chỉ xóa đúng dữ liệu của tháng trước (không ảnh hưởng dữ liệu mới phát sinh từ 00:00 ngày 01)
   await env.DB.prepare(`DELETE FROM overtime_logs WHERE month_key = ?1`)
     .bind(prevMonthKey)
     .run();
