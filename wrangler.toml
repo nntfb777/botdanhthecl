@@ -1,11 +1,11 @@
-name = "bot-danh-the-worker"
+name = "botdanhthecl"
 main = "src/index.ts"
 compatibility_date = "2024-11-27"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "bot-danhthe-db"
-database_id = "THAY_DATABASE_ID_CUA_BAN_VAO_DAY"
+database_id = "d235e5a4-a2c0-48fc-a72e-d6a65dfc6040"
 
 [vars]
 AUTO_CONFIRM_USER_ID = "0" # Thay bằng ID đặc biệt nếu cần tự duyệt ngay, để "0" nếu tắt
