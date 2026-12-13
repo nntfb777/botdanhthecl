@@ -31,14 +31,16 @@ async function getGroupLimit(db: D1Database, chatId: number): Promise<number> {
   return row?.max_limit ?? DEFAULT_LIMIT;
 }
 
-// Giữ nguyên logic đếm người ra ngoài trong storage.py: chỉ đếm các phiên có card_minutes !== 30
-async function getOutsideCountNon30(
+// Đếm cả ACTIVE và PENDING (trừ thẻ 30 phút) để giữ chặt slot khi có yêu cầu sát nhau
+async function getOccupiedCountNon30(
   db: D1Database,
   chatId: number,
 ): Promise<number> {
   const row = await db
     .prepare(
-      `SELECT COUNT(*) as cnt FROM active_sessions WHERE chat_id = ?1 AND card_minutes != 30`,
+      `SELECT COUNT(*) as cnt
+       FROM active_sessions
+       WHERE chat_id = ?1 AND status IN ('ACTIVE', 'PENDING') AND card_minutes != 30`,
     )
     .bind(chatId)
     .first<{ cnt: number }>();
@@ -127,7 +129,6 @@ async function handleMessage(env: Env, msg: any) {
   // /1, /2, /3
   if (cmd in CARD_TYPES) {
     const card = CARD_TYPES[cmd];
-
     const existing = await env.DB.prepare(
       `SELECT status, card_minutes FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
     )
@@ -142,7 +143,6 @@ async function handleMessage(env: Env, msg: any) {
       });
       return;
     }
-
     if (existing?.status === "PENDING") {
       await callTg(env.BOT_TOKEN, "sendMessage", {
         chat_id: chatId,
@@ -152,20 +152,18 @@ async function handleMessage(env: Env, msg: any) {
       return;
     }
 
-    const current = await getOutsideCountNon30(env.DB, chatId);
     const limit = await getGroupLimit(env.DB, chatId);
-    const force = current >= limit && card !== 30;
 
-    if (!force) {
+    // Thẻ 30 phút không tính vào giới hạn slot như quy ước của bot
+    if (card === 30) {
       const sent = await callTg(env.BOT_TOKEN, "sendMessage", {
         chat_id: chatId,
         reply_to_message_id: msg.message_id,
         parse_mode: "HTML",
         text: `${mentionHtml(userId, fullName)} có thời gian ra ngoài ${card} phút.`,
       });
-      if (!sent.ok) {
-        return;
-      }
+      if (!sent.ok) return;
+
       await confirmSession(
         env.DB,
         chatId,
@@ -179,49 +177,91 @@ async function handleMessage(env: Env, msg: any) {
       return;
     }
 
-    const text =
-      `⚠️ ${mentionHtml(userId, fullName)} muốn ra ngoài ${card} phút.\n\n` +
-      `Nhóm đã đạt giới hạn người ra ngoài.\n` +
-      `Bạn vẫn muốn đi?`;
-
-    const sent = await callTg(env.BOT_TOKEN, "sendMessage", {
-      chat_id: chatId,
-      reply_to_message_id: msg.message_id,
-      parse_mode: "HTML",
-      text,
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: FORCE_BUTTON, callback_data: `force:${userId}` }],
-          [{ text: CANCEL_BUTTON, callback_data: `cancel:${userId}` }],
-        ],
-      },
-    });
-
-    if (!sent.ok) {
-      return;
-    }
-
+    // Đặt chỗ tạm ở trạng thái PENDING trước khi kiểm tra lại tổng slot trên D1
+    const ts = nowSec();
     await env.DB.prepare(
       `INSERT INTO active_sessions (
-        chat_id, user_id, user_name, card_minutes, status, is_force, warned,
-        reply_chat_id, reply_message_id, command_message_id, created_at, started_at
-      )
-      VALUES (?1, ?2, ?3, ?4, 'PENDING', 1, 0, ?5, ?6, ?7, ?8, NULL)`,
+          chat_id, user_id, user_name, card_minutes, status, is_force, warned,
+          reply_chat_id, reply_message_id, command_message_id, created_at, started_at
+        ) VALUES (?1, ?2, ?3, ?4, 'PENDING', 0, 0, ?5, NULL, ?6, ?7, NULL)
+        ON CONFLICT(chat_id, user_id) DO UPDATE SET
+          user_name = ?3, card_minutes = ?4, status = 'PENDING', is_force = 0,
+          warned = 0, reply_chat_id = ?5, reply_message_id = NULL,
+          command_message_id = ?6, created_at = ?7, started_at = NULL`,
     )
-      .bind(
+      .bind(chatId, userId, fullName, card, chatId, msg.message_id, ts)
+      .run();
+
+    const occupiedAfterInsert = await getOccupiedCountNon30(env.DB, chatId);
+    const isOverLimit = occupiedAfterInsert > limit;
+
+    if (!isOverLimit) {
+      const sent = await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        parse_mode: "HTML",
+        text: `${mentionHtml(userId, fullName)} có thời gian ra ngoài ${card} phút.`,
+      });
+
+      if (!sent.ok) {
+        await env.DB.prepare(
+          `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2 AND status = 'PENDING'`,
+        )
+          .bind(chatId, userId)
+          .run();
+        return;
+      }
+
+      await confirmSession(
+        env.DB,
         chatId,
         userId,
         fullName,
         card,
+        false,
         chatId,
         sent.result?.message_id ?? null,
-        msg.message_id,
-        nowSec(),
+      );
+      return;
+    }
+
+    // Đã vượt giới hạn (tính cả ACTIVE và PENDING): giữ PENDING và gửi cảnh báo
+    const warnText =
+      `⚠️ ${mentionHtml(userId, fullName)} muốn ra ngoài ${card} phút.\n\n` +
+      `Nhóm đã đạt giới hạn người ra ngoài.\n` +
+      `Bạn vẫn muốn đi?`;
+
+    const sentWarn = await callTg(env.BOT_TOKEN, "sendMessage", {
+      chat_id: chatId,
+      reply_to_message_id: msg.message_id,
+      parse_mode: "HTML",
+      text: warnText,
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: FORCE_BUTTON, callback_data: `force:${userId}` }],
+          [{ text: CANCEL_BUTTON, callback_data: `cancel:${user_id}` }],
+        ],
+      },
+    });
+
+    if (!sentWarn.ok) {
+      await env.DB.prepare(
+        `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2 AND status = 'PENDING'`,
       )
+        .bind(chatId, userId)
+        .run();
+      return;
+    }
+
+    await env.DB.prepare(
+      `UPDATE active_sessions
+         SET is_force = 1, reply_message_id = ?1
+         WHERE chat_id = ?2 AND user_id = ?3`,
+    )
+      .bind(sentWarn.result?.message_id ?? null, chatId, userId)
       .run();
     return;
   }
-
   // /ok
   if (cmd === "ok") {
     const data = await env.DB.prepare(
