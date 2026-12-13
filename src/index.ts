@@ -1,7 +1,7 @@
 import { Hono } from "hono";
 import { handleCron } from "./cron";
 import { handleUpdate } from "./handlers";
-import { Env } from "./telegram";
+import { Env, notifyErrorGroup } from "./telegram";
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -28,22 +28,40 @@ app.post("/webhook", async (c) => {
     return c.json({ ok: false, error: "Unauthorized" }, 401);
   }
 
-  const update = await c.req.json();
+  let update: any;
+  try {
+    update = await c.req.json();
+  } catch (err) {
+    logTraceback("webhook:json", err);
+    await notifyErrorGroup(c.env.BOT_TOKEN, "webhook:json", err);
+    return c.json({ ok: false, error: "Invalid JSON" }, 400);
+  }
+
+  const chatId =
+    update?.message?.chat?.id ??
+    update?.callback_query?.message?.chat?.id ??
+    "N/A";
+  const textOrData =
+    update?.message?.text ?? update?.callback_query?.data ?? "N/A";
+
   console.log(
     "[webhook] update_id:",
     update?.update_id,
     "chat_id:",
-    update?.message?.chat?.id ??
-      update?.callback_query?.message?.chat?.id ??
-      "N/A",
+    chatId,
     "text:",
-    update?.message?.text ?? update?.callback_query?.data ?? "N/A",
+    textOrData,
   );
 
   c.executionCtx.waitUntil(
-    handleUpdate(c.env, update).catch((err) =>
-      logTraceback("handleUpdate", err),
-    ),
+    handleUpdate(c.env, update).catch(async (err) => {
+      logTraceback("handleUpdate", err);
+      await notifyErrorGroup(c.env.BOT_TOKEN, "handleUpdate", err, {
+        update_id: update?.update_id,
+        chat_id: chatId,
+        text: textOrData,
+      });
+    }),
   );
 
   return c.json({ ok: true });
@@ -57,9 +75,12 @@ export default {
     ctx: ExecutionContext,
   ) {
     ctx.waitUntil(
-      handleCron(env, controller.cron).catch((err) =>
-        logTraceback(`cron:${controller.cron}`, err),
-      ),
+      handleCron(env, controller.cron).catch(async (err) => {
+        logTraceback(`cron:${controller.cron}`, err);
+        await notifyErrorGroup(env.BOT_TOKEN, `cron:${controller.cron}`, err, {
+          cron: controller.cron,
+        });
+      }),
     );
   },
 };

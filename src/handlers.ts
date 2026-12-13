@@ -9,6 +9,7 @@ import {
   getVnShiftRange,
   getVnTimeInfo,
   mentionHtml,
+  notifyErrorGroup,
   nowSec,
 } from "./telegram";
 
@@ -103,84 +104,174 @@ async function confirmSession(
   ]);
 }
 
+async function cleanupPendingSafe(
+  env: Env,
+  chatId: number,
+  userId: number,
+  scope: string,
+) {
+  try {
+    await env.DB.prepare(
+      `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2 AND status = 'PENDING'`,
+    )
+      .bind(chatId, userId)
+      .run();
+  } catch (err) {
+    console.error(
+      `[${scope}] Lỗi dọn PENDING chat_id=${chatId} user_id=${userId}:`,
+      err,
+    );
+    await notifyErrorGroup(env.BOT_TOKEN, `${scope}:cleanupPending`, err, {
+      chat_id: chatId,
+      user_id: userId,
+    });
+  }
+}
+
 export async function handleUpdate(env: Env, update: any) {
-  if (update.message) {
-    await handleMessage(env, update.message);
-  } else if (update.callback_query) {
-    await handleCallback(env, update.callback_query);
+  try {
+    if (update?.message) {
+      await handleMessage(env, update.message);
+    } else if (update?.callback_query) {
+      await handleCallback(env, update.callback_query);
+    }
+  } catch (err) {
+    console.error("[handleUpdate] Lỗi không bắt được:", err);
+    await notifyErrorGroup(env.BOT_TOKEN, "handleUpdate", err, {
+      update_id: update?.update_id,
+      chat_id:
+        update?.message?.chat?.id ?? update?.callback_query?.message?.chat?.id,
+    });
   }
 }
 
 async function handleMessage(env: Env, msg: any) {
-  if (!msg.text || !msg.from) return;
+  if (!msg?.text || !msg?.from) return;
 
   const chatId: number = msg.chat.id;
   const userId: number = msg.from.id;
   const fullName: string =
     [msg.from.first_name, msg.from.last_name].filter(Boolean).join(" ") ||
     String(userId);
-  const firstToken = msg.text.trim().split(/\s+/)[0].split("@")[0];
+  const firstToken = String(msg.text).trim().split(/\s+/)[0].split("@")[0];
   const cmd = firstToken.startsWith("/")
     ? firstToken.slice(1).toLowerCase()
     : "";
 
-  await ensureGroup(env.DB, chatId, msg.chat.title);
+  try {
+    await ensureGroup(env.DB, chatId, msg.chat.title);
+  } catch (err) {
+    console.error(`[handleMessage:ensureGroup] Lỗi chat_id=${chatId}:`, err);
+    await notifyErrorGroup(env.BOT_TOKEN, "handleMessage:ensureGroup", err, {
+      chat_id: chatId,
+      user_id: userId,
+    });
+  }
 
   // /1, /2, /3
   if (cmd in CARD_TYPES) {
     const card = CARD_TYPES[cmd];
-    const existing = await env.DB.prepare(
-      `SELECT status, card_minutes FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
-    )
-      .bind(chatId, userId)
-      .first<{ status: string; card_minutes: number }>();
+    let existing: { status: string; card_minutes: number } | null = null;
+    try {
+      existing = await env.DB.prepare(
+        `SELECT status, card_minutes FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
+      )
+        .bind(chatId, userId)
+        .first<{ status: string; card_minutes: number }>();
+    } catch (err) {
+      console.error(
+        `[card:queryExisting] Lỗi chat_id=${chatId} user_id=${userId}:`,
+        err,
+      );
+      await notifyErrorGroup(env.BOT_TOKEN, "card:queryExisting", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+      return;
+    }
 
     if (existing?.status === "ACTIVE") {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: "⚠️ Bạn đang ở ngoài.",
-      });
+      try {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "⚠️ Bạn đang ở ngoài.",
+        });
+      } catch (err) {
+        console.error("[card:replyActive] Lỗi gửi tin:", err);
+      }
       return;
     }
     if (existing?.status === "PENDING") {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: "⚠️ Bạn đang có yêu cầu chờ xác nhận.",
-      });
+      try {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "⚠️ Bạn đang có yêu cầu chờ xác nhận.",
+        });
+      } catch (err) {
+        console.error("[card:replyPending] Lỗi gửi tin:", err);
+      }
       return;
     }
 
-    const limit = await getGroupLimit(env.DB, chatId);
+    let limit = DEFAULT_LIMIT;
+    try {
+      limit = await getGroupLimit(env.DB, chatId);
+    } catch (err) {
+      console.error(`[card:getGroupLimit] Lỗi chat_id=${chatId}:`, err);
+      await notifyErrorGroup(env.BOT_TOKEN, "card:getGroupLimit", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+    }
 
     // Thẻ 30 phút không tính vào giới hạn slot như quy ước của bot
     if (card === 30) {
-      const sent = await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        parse_mode: "HTML",
-        text: `${mentionHtml(userId, fullName)} có thời gian ra ngoài ${card} phút.`,
-      });
+      let sent: { ok: boolean; result?: any };
+      try {
+        sent = await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          parse_mode: "HTML",
+          text: `${mentionHtml(userId, fullName)} có thời gian ra ngoài ${card} phút.`,
+        });
+      } catch (err) {
+        console.error("[card30:sendMessage] Exception:", err);
+        await notifyErrorGroup(env.BOT_TOKEN, "card30:sendMessage", err, {
+          chat_id: chatId,
+          user_id: userId,
+        });
+        return;
+      }
       if (!sent.ok) return;
 
-      await confirmSession(
-        env.DB,
-        chatId,
-        userId,
-        fullName,
-        card,
-        false,
-        chatId,
-        sent.result?.message_id ?? null,
-      );
+      try {
+        await confirmSession(
+          env.DB,
+          chatId,
+          userId,
+          fullName,
+          card,
+          false,
+          chatId,
+          sent.result?.message_id ?? null,
+        );
+      } catch (err) {
+        console.error("[card30:confirmSession] Lỗi DB:", err);
+        await notifyErrorGroup(env.BOT_TOKEN, "card30:confirmSession", err, {
+          chat_id: chatId,
+          user_id: userId,
+        });
+      }
       return;
     }
 
     // Đặt chỗ tạm ở trạng thái PENDING trước khi kiểm tra lại tổng slot trên D1
     const ts = nowSec();
-    await env.DB.prepare(
-      `INSERT INTO active_sessions (
+    try {
+      await env.DB.prepare(
+        `INSERT INTO active_sessions (
           chat_id, user_id, user_name, card_minutes, status, is_force, warned,
           reply_chat_id, reply_message_id, command_message_id, created_at, started_at
         ) VALUES (?1, ?2, ?3, ?4, 'PENDING', 0, 0, ?5, NULL, ?6, ?7, NULL)
@@ -188,40 +279,74 @@ async function handleMessage(env: Env, msg: any) {
           user_name = ?3, card_minutes = ?4, status = 'PENDING', is_force = 0,
           warned = 0, reply_chat_id = ?5, reply_message_id = NULL,
           command_message_id = ?6, created_at = ?7, started_at = NULL`,
-    )
-      .bind(chatId, userId, fullName, card, chatId, msg.message_id, ts)
-      .run();
+      )
+        .bind(chatId, userId, fullName, card, chatId, msg.message_id, ts)
+        .run();
+    } catch (err) {
+      console.error("[card:insertPending] Lỗi ghi PENDING:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "card:insertPending", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+      return;
+    }
 
-    const occupiedAfterInsert = await getOccupiedCountNon30(env.DB, chatId);
+    let occupiedAfterInsert = limit + 1;
+    try {
+      occupiedAfterInsert = await getOccupiedCountNon30(env.DB, chatId);
+    } catch (err) {
+      console.error("[card:getOccupiedCount] Lỗi đếm slot:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "card:getOccupiedCount", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+    }
+
     const isOverLimit = occupiedAfterInsert > limit;
 
     if (!isOverLimit) {
-      const sent = await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        parse_mode: "HTML",
-        text: `${mentionHtml(userId, fullName)} có thời gian ra ngoài ${card} phút.`,
-      });
-
-      if (!sent.ok) {
-        await env.DB.prepare(
-          `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2 AND status = 'PENDING'`,
-        )
-          .bind(chatId, userId)
-          .run();
+      let sent: { ok: boolean; result?: any };
+      try {
+        sent = await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          parse_mode: "HTML",
+          text: `${mentionHtml(userId, fullName)} có thời gian ra ngoài ${card} phút.`,
+        });
+      } catch (err) {
+        console.error("[card:sendNormal] Exception:", err);
+        await cleanupPendingSafe(env, chatId, userId, "card:sendNormal");
+        await notifyErrorGroup(env.BOT_TOKEN, "card:sendNormal", err, {
+          chat_id: chatId,
+          user_id: userId,
+        });
         return;
       }
 
-      await confirmSession(
-        env.DB,
-        chatId,
-        userId,
-        fullName,
-        card,
-        false,
-        chatId,
-        sent.result?.message_id ?? null,
-      );
+      if (!sent.ok) {
+        await cleanupPendingSafe(env, chatId, userId, "card:sendNormalNotOk");
+        return;
+      }
+
+      try {
+        await confirmSession(
+          env.DB,
+          chatId,
+          userId,
+          fullName,
+          card,
+          false,
+          chatId,
+          sent.result?.message_id ?? null,
+        );
+      } catch (err) {
+        console.error("[card:confirmNormal] Lỗi DB:", err);
+        await cleanupPendingSafe(env, chatId, userId, "card:confirmNormal");
+        await notifyErrorGroup(env.BOT_TOKEN, "card:confirmNormal", err, {
+          chat_id: chatId,
+          user_id: userId,
+        });
+      }
       return;
     }
 
@@ -231,457 +356,634 @@ async function handleMessage(env: Env, msg: any) {
       `Nhóm đã đạt giới hạn người ra ngoài.\n` +
       `Bạn vẫn muốn đi?`;
 
-    const sentWarn = await callTg(env.BOT_TOKEN, "sendMessage", {
-      chat_id: chatId,
-      reply_to_message_id: msg.message_id,
-      parse_mode: "HTML",
-      text: warnText,
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: FORCE_BUTTON, callback_data: `force:${userId}` }],
-          [{ text: CANCEL_BUTTON, callback_data: `cancel:${user_id}` }],
-        ],
-      },
-    });
-
-    if (!sentWarn.ok) {
-      await env.DB.prepare(
-        `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2 AND status = 'PENDING'`,
-      )
-        .bind(chatId, userId)
-        .run();
+    let sentWarn: { ok: boolean; result?: any };
+    try {
+      sentWarn = await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        parse_mode: "HTML",
+        text: warnText,
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: FORCE_BUTTON, callback_data: `force:${userId}` }],
+            [{ text: CANCEL_BUTTON, callback_data: `cancel:${userId}` }],
+          ],
+        },
+      });
+    } catch (err) {
+      console.error("[card:sendWarn] Exception:", err);
+      await cleanupPendingSafe(env, chatId, userId, "card:sendWarn");
+      await notifyErrorGroup(env.BOT_TOKEN, "card:sendWarn", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
       return;
     }
 
-    await env.DB.prepare(
-      `UPDATE active_sessions
-         SET is_force = 1, reply_message_id = ?1
-         WHERE chat_id = ?2 AND user_id = ?3`,
-    )
-      .bind(sentWarn.result?.message_id ?? null, chatId, userId)
-      .run();
+    if (!sentWarn.ok) {
+      await cleanupPendingSafe(env, chatId, userId, "card:sendWarnNotOk");
+      return;
+    }
+
+    try {
+      await env.DB.prepare(
+        `UPDATE active_sessions
+           SET is_force = 1, reply_message_id = ?1
+           WHERE chat_id = ?2 AND user_id = ?3`,
+      )
+        .bind(sentWarn.result?.message_id ?? null, chatId, userId)
+        .run();
+    } catch (err) {
+      console.error(
+        "[card:updateWarnMsgId] Lỗi cập nhật reply_message_id:",
+        err,
+      );
+      await notifyErrorGroup(env.BOT_TOKEN, "card:updateWarnMsgId", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+    }
     return;
   }
+
   // /ok
   if (cmd === "ok") {
-    const data = await env.DB.prepare(
-      `SELECT user_name, card_minutes, status, started_at FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
-    )
-      .bind(chatId, userId)
-      .first<{
-        user_name: string;
-        card_minutes: number;
-        status: string;
-        started_at: number | null;
-      }>();
+    let data: {
+      user_name: string;
+      card_minutes: number;
+      status: string;
+      started_at: number | null;
+    } | null = null;
+    try {
+      data = await env.DB.prepare(
+        `SELECT user_name, card_minutes, status, started_at FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
+      )
+        .bind(chatId, userId)
+        .first<{
+          user_name: string;
+          card_minutes: number;
+          status: string;
+          started_at: number | null;
+        }>();
+    } catch (err) {
+      console.error("[ok:query] Lỗi truy vấn active_sessions:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "ok:query", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+      return;
+    }
 
     if (!data || data.status !== "ACTIVE" || data.started_at === null) {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: "Bạn chưa đánh thẻ ra ngoài.",
-      });
+      try {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "Bạn chưa đánh thẻ ra ngoài.",
+        });
+      } catch (err) {
+        console.error("[ok:notActive] Lỗi gửi tin:", err);
+      }
       return;
     }
 
     const minutes = elapsedMinutes(data.started_at);
-    await env.DB.prepare(
-      `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
-    )
-      .bind(chatId, userId)
-      .run();
+    try {
+      await env.DB.prepare(
+        `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
+      )
+        .bind(chatId, userId)
+        .run();
+    } catch (err) {
+      console.error("[ok:deleteSession] Lỗi xóa session:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "ok:deleteSession", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+      return;
+    }
 
     if (minutes > data.card_minutes) {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: `🚨 Tổ trưởng ơi! ${data.user_name} đã vắng mặt ${minutes} phút. Lố giờ rồi mới /ok nè!!!`,
-      });
-      const { monthKey } = getVnTimeInfo();
-      await env.DB.prepare(
-        `INSERT INTO overtime_logs (chat_id, user_id, user_name, card_minutes, actual_minutes, month_key, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
-      )
-        .bind(
-          chatId,
-          userId,
-          data.user_name,
-          data.card_minutes,
-          minutes,
-          monthKey,
-          nowSec(),
+      try {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: `🚨 Tổ trưởng ơi! ${data.user_name} đã vắng mặt ${minutes} phút. Lố giờ rồi mới /ok nè!!!`,
+        });
+      } catch (err) {
+        console.error("[ok:sendOvertime] Lỗi gửi tin lố giờ:", err);
+        await notifyErrorGroup(env.BOT_TOKEN, "ok:sendOvertime", err, {
+          chat_id: chatId,
+          user_id: userId,
+        });
+      }
+      try {
+        const { monthKey } = getVnTimeInfo();
+        await env.DB.prepare(
+          `INSERT INTO overtime_logs (chat_id, user_id, user_name, card_minutes, actual_minutes, month_key, created_at)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
         )
-        .run();
+          .bind(
+            chatId,
+            userId,
+            data.user_name,
+            data.card_minutes,
+            minutes,
+            monthKey,
+            nowSec(),
+          )
+          .run();
+      } catch (err) {
+        console.error("[ok:insertOvertimeLog] Lỗi ghi overtime_logs:", err);
+        await notifyErrorGroup(env.BOT_TOKEN, "ok:insertOvertimeLog", err, {
+          chat_id: chatId,
+          user_id: userId,
+        });
+      }
     } else {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: `${data.user_name} đã vắng mặt ${minutes} phút.`,
-      });
+      try {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: `${data.user_name} đã vắng mặt ${minutes} phút.`,
+        });
+      } catch (err) {
+        console.error("[ok:sendNormal] Lỗi gửi tin:", err);
+        await notifyErrorGroup(env.BOT_TOKEN, "ok:sendNormal", err, {
+          chat_id: chatId,
+          user_id: userId,
+        });
+      }
     }
     return;
   }
 
   // /stat
   if (cmd === "stat") {
-    const text = await buildStat(env.DB, chatId);
-    await callTg(env.BOT_TOKEN, "sendMessage", {
-      chat_id: chatId,
-      reply_to_message_id: msg.message_id,
-      text,
-    });
+    try {
+      const text = await buildStat(env.DB, chatId);
+      await callTg(env.BOT_TOKEN, "sendMessage", {
+        chat_id: chatId,
+        reply_to_message_id: msg.message_id,
+        text,
+      });
+    } catch (err) {
+      console.error("[stat] Lỗi xử lý /stat:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "cmd:stat", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+    }
     return;
   }
 
   // /list
   if (cmd === "list") {
-    const { results } = await env.DB.prepare(
-      `SELECT user_id, user_name, card_minutes, started_at
-       FROM active_sessions
-       WHERE chat_id = ?1 AND status = 'ACTIVE' AND started_at IS NOT NULL`,
-    )
-      .bind(chatId)
-      .all<{
-        user_id: number;
-        user_name: string;
-        card_minutes: number;
-        started_at: number;
-      }>();
+    try {
+      const { results } = await env.DB.prepare(
+        `SELECT user_id, user_name, card_minutes, started_at
+         FROM active_sessions
+         WHERE chat_id = ?1 AND status = 'ACTIVE' AND started_at IS NOT NULL`,
+      )
+        .bind(chatId)
+        .all<{
+          user_id: number;
+          user_name: string;
+          card_minutes: number;
+          started_at: number;
+        }>();
 
-    if (!results || results.length === 0) {
+      if (!results || results.length === 0) {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "Hiện không có ai ra ngoài.",
+        });
+        return;
+      }
+
+      let text = "Danh sách đang ra ngoài:\n\n";
+      for (const row of results) {
+        const minute = elapsedMinutes(row.started_at);
+        text += `• ${row.user_name} (${row.card_minutes} phút) đã đi ${minute} phút\n`;
+      }
+
       await callTg(env.BOT_TOKEN, "sendMessage", {
         chat_id: chatId,
         reply_to_message_id: msg.message_id,
-        text: "Hiện không có ai ra ngoài.",
+        text,
       });
-      return;
+    } catch (err) {
+      console.error("[list] Lỗi xử lý /list:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "cmd:list", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
     }
-
-    let text = "Danh sách đang ra ngoài:\n\n";
-    for (const row of results) {
-      const minute = elapsedMinutes(row.started_at);
-      text += `• ${row.user_name} (${row.card_minutes} phút) đã đi ${minute} phút\n`;
-    }
-
-    await callTg(env.BOT_TOKEN, "sendMessage", {
-      chat_id: chatId,
-      reply_to_message_id: msg.message_id,
-      text,
-    });
     return;
   }
 
   // /set <số>
   if (cmd === "set") {
-    const parts = msg.text.trim().split(/\s+/).slice(1);
-    if (parts.length === 0) {
+    try {
+      const parts = String(msg.text).trim().split(/\s+/).slice(1);
+      if (parts.length === 0) {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "/set <số>",
+        });
+        return;
+      }
+      const limit = Number(parts[0]);
+      if (!Number.isInteger(limit)) {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "Giới hạn không hợp lệ.",
+        });
+        return;
+      }
+      if (limit < 1) {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "Giới hạn phải lớn hơn 0.",
+        });
+        return;
+      }
+      await ensureGroup(env.DB, chatId, msg.chat.title);
+      await env.DB.prepare(
+        `UPDATE groups SET max_limit = ?1, updated_at = ?2 WHERE chat_id = ?3`,
+      )
+        .bind(limit, nowSec(), chatId)
+        .run();
       await callTg(env.BOT_TOKEN, "sendMessage", {
         chat_id: chatId,
         reply_to_message_id: msg.message_id,
-        text: "/set <số>",
+        text: `✅ Đã đặt giới hạn là ${limit} người.`,
       });
-      return;
-    }
-    const limit = Number(parts[0]);
-    if (!Number.isInteger(limit)) {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
+    } catch (err) {
+      console.error("[set] Lỗi xử lý /set:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "cmd:set", err, {
         chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: "Giới hạn không hợp lệ.",
+        user_id: userId,
       });
-      return;
     }
-    if (limit < 1) {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: "Giới hạn phải lớn hơn 0.",
-      });
-      return;
-    }
-    await ensureGroup(env.DB, chatId, msg.chat.title);
-    await env.DB.prepare(
-      `UPDATE groups SET max_limit = ?1, updated_at = ?2 WHERE chat_id = ?3`,
-    )
-      .bind(limit, nowSec(), chatId)
-      .run();
-    await callTg(env.BOT_TOKEN, "sendMessage", {
-      chat_id: chatId,
-      reply_to_message_id: msg.message_id,
-      text: `✅ Đã đặt giới hạn là ${limit} người.`,
-    });
     return;
   }
 
   // /reset
   if (cmd === "reset") {
-    await env.DB.batch([
-      env.DB.prepare(`DELETE FROM active_sessions WHERE chat_id = ?1`).bind(
-        chatId,
-      ),
-      env.DB.prepare(`DELETE FROM shift_stats WHERE chat_id = ?1`).bind(chatId),
-    ]);
+    try {
+      await env.DB.batch([
+        env.DB.prepare(`DELETE FROM active_sessions WHERE chat_id = ?1`).bind(
+          chatId,
+        ),
+        env.DB.prepare(`DELETE FROM shift_stats WHERE chat_id = ?1`).bind(
+          chatId,
+        ),
+      ]);
+    } catch (err) {
+      console.error("[reset] Lỗi xử lý /reset:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "cmd:reset", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+    }
     return;
   }
 
   // /xoalog (admin nhóm reply tin nhắn báo lố giờ để xóa log tương ứng trên D1)
   if (cmd === "xoalog") {
-    const allowed = await isGroupAdmin(env.BOT_TOKEN, chatId, userId);
-    if (!allowed) {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: "❌ Chỉ admin nhóm mới có thể xóa log lố giờ.",
-      });
-      return;
-    }
+    try {
+      const allowed = await isGroupAdmin(env.BOT_TOKEN, chatId, userId);
+      if (!allowed) {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "❌ Chỉ admin nhóm mới có thể xóa log lố giờ.",
+        });
+        return;
+      }
 
-    const replyText: string | undefined = msg.reply_to_message?.text;
-    const isFromBot = Boolean(msg.reply_to_message?.from?.is_bot);
-    if (!replyText || !isFromBot) {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: "⚠️ Hãy trả lời (reply) trực tiếp vào tin nhắn báo lố giờ của bot rồi gõ /xoalog.",
-      });
-      return;
-    }
+      const replyText: string | undefined = msg.reply_to_message?.text;
+      const isFromBot = Boolean(msg.reply_to_message?.from?.is_bot);
+      if (!replyText || !isFromBot) {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "⚠️ Hãy trả lời (reply) trực tiếp vào tin nhắn báo lố giờ của bot rồi gõ /xoalog.",
+        });
+        return;
+      }
 
-    const parsed = parseOvertimeReplyText(replyText);
-    if (!parsed.userName) {
-      await callTg(env.BOT_TOKEN, "sendMessage", {
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: "❌ Không nhận diện được thông tin lố giờ từ tin nhắn được trả lời.",
-      });
-      return;
-    }
+      const parsed = parseOvertimeReplyText(replyText);
+      if (!parsed.userName) {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: "❌ Không nhận diện được thông tin lố giờ từ tin nhắn được trả lời.",
+        });
+        return;
+      }
 
-    let target: {
-      id: number;
-      user_name: string;
-      card_minutes: number;
-      actual_minutes: number;
-      month_key: string;
-    } | null = null;
+      let target: {
+        id: number;
+        user_name: string;
+        card_minutes: number;
+        actual_minutes: number;
+        month_key: string;
+      } | null = null;
 
-    if (parsed.cardMinutes !== null) {
-      target = await env.DB.prepare(
-        `SELECT id, user_name, card_minutes, actual_minutes, month_key
-         FROM overtime_logs
-         WHERE chat_id = ?1 AND user_name = ?2 AND card_minutes = ?3
-         ORDER BY created_at DESC, id DESC
-         LIMIT 1`,
+      if (parsed.cardMinutes !== null) {
+        target = await env.DB.prepare(
+          `SELECT id, user_name, card_minutes, actual_minutes, month_key
+           FROM overtime_logs
+           WHERE chat_id = ?1 AND user_name = ?2 AND card_minutes = ?3
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+        )
+          .bind(chatId, parsed.userName, parsed.cardMinutes)
+          .first();
+      } else if (parsed.actualMinutes !== null) {
+        target = await env.DB.prepare(
+          `SELECT id, user_name, card_minutes, actual_minutes, month_key
+           FROM overtime_logs
+           WHERE chat_id = ?1 AND user_name = ?2 AND actual_minutes = ?3
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+        )
+          .bind(chatId, parsed.userName, parsed.actualMinutes)
+          .first();
+      }
+
+      if (!target) {
+        target = await env.DB.prepare(
+          `SELECT id, user_name, card_minutes, actual_minutes, month_key
+           FROM overtime_logs
+           WHERE chat_id = ?1 AND user_name = ?2
+           ORDER BY created_at DESC, id DESC
+           LIMIT 1`,
+        )
+          .bind(chatId, parsed.userName)
+          .first();
+      }
+
+      if (!target) {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: `⚠️ Không tìm thấy bản ghi lố giờ nào của ${parsed.userName} trong nhóm này trên DB.`,
+        });
+        return;
+      }
+
+      await env.DB.prepare(
+        `DELETE FROM overtime_logs WHERE id = ?1 AND chat_id = ?2`,
       )
-        .bind(chatId, parsed.userName, parsed.cardMinutes)
-        .first();
-    } else if (parsed.actualMinutes !== null) {
-      target = await env.DB.prepare(
-        `SELECT id, user_name, card_minutes, actual_minutes, month_key
-         FROM overtime_logs
-         WHERE chat_id = ?1 AND user_name = ?2 AND actual_minutes = ?3
-         ORDER BY created_at DESC, id DESC
-         LIMIT 1`,
-      )
-        .bind(chatId, parsed.userName, parsed.actualMinutes)
-        .first();
-    }
+        .bind(target.id, chatId)
+        .run();
 
-    if (!target) {
-      target = await env.DB.prepare(
-        `SELECT id, user_name, card_minutes, actual_minutes, month_key
-         FROM overtime_logs
-         WHERE chat_id = ?1 AND user_name = ?2
-         ORDER BY created_at DESC, id DESC
-         LIMIT 1`,
-      )
-        .bind(chatId, parsed.userName)
-        .first();
-    }
-
-    if (!target) {
       await callTg(env.BOT_TOKEN, "sendMessage", {
         chat_id: chatId,
         reply_to_message_id: msg.message_id,
-        text: `⚠️ Không tìm thấy bản ghi lố giờ nào của ${parsed.userName} trong nhóm này trên DB.`,
+        text: `✅ Đã xóa log lố giờ của ${target.user_name} (thẻ ${target.card_minutes}p / vắng ${target.actual_minutes}p, ${target.month_key}).`,
       });
-      return;
+    } catch (err) {
+      console.error("[xoalog] Lỗi xử lý /xoalog:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "cmd:xoalog", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
     }
-
-    await env.DB.prepare(
-      `DELETE FROM overtime_logs WHERE id = ?1 AND chat_id = ?2`,
-    )
-      .bind(target.id, chatId)
-      .run();
-
-    await callTg(env.BOT_TOKEN, "sendMessage", {
-      chat_id: chatId,
-      reply_to_message_id: msg.message_id,
-      text: `✅ Đã xóa log lố giờ của ${target.user_name} (thẻ ${target.card_minutes}p / vắng ${target.actual_minutes}p, ${target.month_key}).`,
-    });
     return;
   }
+
   // /log
   if (cmd === "log") {
-    const { month, year, monthKey } = getVnTimeInfo();
-    const { results } = await env.DB.prepare(
-      `SELECT user_id, user_name, COUNT(*) as total
-       FROM overtime_logs
-       WHERE chat_id = ?1 AND month_key = ?2
-       GROUP BY user_id, user_name`,
-    )
-      .bind(chatId, monthKey)
-      .all<{ user_id: number; user_name: string; total: number }>();
+    try {
+      const { month, year, monthKey } = getVnTimeInfo();
+      const { results } = await env.DB.prepare(
+        `SELECT user_id, user_name, COUNT(*) as total
+         FROM overtime_logs
+         WHERE chat_id = ?1 AND month_key = ?2
+         GROUP BY user_id, user_name`,
+      )
+        .bind(chatId, monthKey)
+        .all<{ user_id: number; user_name: string; total: number }>();
 
-    if (!results || results.length === 0) {
+      if (!results || results.length === 0) {
+        await callTg(env.BOT_TOKEN, "sendMessage", {
+          chat_id: chatId,
+          reply_to_message_id: msg.message_id,
+          text: `🎉 Tháng ${month}/${year} chưa có ai bị ghi nhận lố giờ.`,
+        });
+        return;
+      }
+
+      const byUser = new Map<
+        string,
+        { total: number; names: Map<string, number> }
+      >();
+      for (const r of results) {
+        const key = String(r.user_id);
+        const entry = byUser.get(key) || {
+          total: 0,
+          names: new Map<string, number>(),
+        };
+        entry.total += r.total;
+        entry.names.set(
+          r.user_name,
+          (entry.names.get(r.user_name) || 0) + r.total,
+        );
+        byUser.set(key, entry);
+      }
+
+      const title = msg.chat.title || "Nhóm";
+      let text = `📊 Thống kê số lần lố giờ trong tháng ${month}/${year} của ${title}\n\n`;
+      const sorted = Array.from(byUser.entries()).sort(
+        (a, b) => b[1].total - a[1].total,
+      );
+
+      for (let idx = 0; idx < sorted.length; idx++) {
+        const rank = idx + 1;
+        const [uidStr, entry] = sorted[idx];
+        let currentName = `ID ${uidStr}`;
+        try {
+          const chatRes = await callTg(env.BOT_TOKEN, "getChat", {
+            chat_id: Number(uidStr),
+          });
+          if (chatRes.ok && chatRes.result) {
+            currentName =
+              [chatRes.result.first_name, chatRes.result.last_name]
+                .filter(Boolean)
+                .join(" ") || currentName;
+          }
+        } catch (chatErr) {
+          console.error(
+            `[log:getChat] Lỗi lấy tên user_id=${uidStr}:`,
+            chatErr,
+          );
+        }
+
+        const icon =
+          rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : "🔹";
+        text += `${icon} ${currentName}: ${entry.total} lần`;
+        const nameEntries = Array.from(entry.names.entries());
+        if (
+          nameEntries.length > 1 ||
+          (nameEntries.length === 1 && nameEntries[0][0] !== currentName)
+        ) {
+          const detail = nameEntries
+            .map(([n, c]) => `${n}: ${c} lần`)
+            .join(", ");
+          text += ` (${detail})`;
+        }
+        text += "\n";
+      }
+
       await callTg(env.BOT_TOKEN, "sendMessage", {
         chat_id: chatId,
         reply_to_message_id: msg.message_id,
-        text: `🎉 Tháng ${month}/${year} chưa có ai bị ghi nhận lố giờ.`,
+        text,
       });
-      return;
-    }
-
-    const byUser = new Map<
-      string,
-      { total: number; names: Map<string, number> }
-    >();
-    for (const r of results) {
-      const key = String(r.user_id);
-      const entry = byUser.get(key) || {
-        total: 0,
-        names: new Map<string, number>(),
-      };
-      entry.total += r.total;
-      entry.names.set(
-        r.user_name,
-        (entry.names.get(r.user_name) || 0) + r.total,
-      );
-      byUser.set(key, entry);
-    }
-
-    const title = msg.chat.title || "Nhóm";
-    let text = `📊 Thống kê số lần lố giờ trong tháng ${month}/${year} của ${title}\n\n`;
-    const sorted = Array.from(byUser.entries()).sort(
-      (a, b) => b[1].total - a[1].total,
-    );
-
-    for (let idx = 0; idx < sorted.length; idx++) {
-      const rank = idx + 1;
-      const [uidStr, entry] = sorted[idx];
-      let currentName = `ID ${uidStr}`;
-      const chatRes = await callTg(env.BOT_TOKEN, "getChat", {
-        chat_id: Number(uidStr),
+    } catch (err) {
+      console.error("[log] Lỗi xử lý /log:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "cmd:log", err, {
+        chat_id: chatId,
+        user_id: userId,
       });
-      if (chatRes.ok && chatRes.result) {
-        currentName =
-          [chatRes.result.first_name, chatRes.result.last_name]
-            .filter(Boolean)
-            .join(" ") || currentName;
-      }
-
-      const icon =
-        rank === 1 ? "🥇" : rank === 2 ? "🥈" : rank === 3 ? "🥉" : "🔹";
-      text += `${icon} ${currentName}: ${entry.total} lần`;
-      const nameEntries = Array.from(entry.names.entries());
-      if (
-        nameEntries.length > 1 ||
-        (nameEntries.length === 1 && nameEntries[0][0] !== currentName)
-      ) {
-        const detail = nameEntries.map(([n, c]) => `${n}: ${c} lần`).join(", ");
-        text += ` (${detail})`;
-      }
-      text += "\n";
     }
-
-    await callTg(env.BOT_TOKEN, "sendMessage", {
-      chat_id: chatId,
-      reply_to_message_id: msg.message_id,
-      text,
-    });
   }
 }
 
 async function handleCallback(env: Env, query: any) {
-  const dataStr: string = query.data || "";
+  const dataStr: string = query?.data || "";
   if (!dataStr.includes(":")) return;
 
   const [action, rawUserId] = dataStr.split(":");
   const userId = Number(rawUserId);
 
-  if (query.from?.id !== userId) {
-    await callTg(env.BOT_TOKEN, "answerCallbackQuery", {
-      callback_query_id: query.id,
-      text: "❌ Đây không phải yêu cầu của bạn.",
-      show_alert: true,
-    });
-    return;
+  try {
+    if (query.from?.id !== userId) {
+      await callTg(env.BOT_TOKEN, "answerCallbackQuery", {
+        callback_query_id: query.id,
+        text: "❌ Đây không phải yêu cầu của bạn.",
+        show_alert: true,
+      });
+      return;
+    }
+  } catch (err) {
+    console.error("[callback:checkOwner] Lỗi:", err);
   }
 
-  await callTg(env.BOT_TOKEN, "answerCallbackQuery", {
-    callback_query_id: query.id,
-  });
+  try {
+    await callTg(env.BOT_TOKEN, "answerCallbackQuery", {
+      callback_query_id: query.id,
+    });
+  } catch (err) {
+    console.error("[callback:answer] Lỗi:", err);
+  }
 
   const chatId: number = query.message?.chat?.id;
   const messageId: number | undefined = query.message?.message_id;
   if (!chatId || !messageId) return;
 
-  const pending = await env.DB.prepare(
-    `SELECT user_name, card_minutes, status FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
-  )
-    .bind(chatId, userId)
-    .first<{ user_name: string; card_minutes: number; status: string }>();
+  let pending: {
+    user_name: string;
+    card_minutes: number;
+    status: string;
+  } | null = null;
+  try {
+    pending = await env.DB.prepare(
+      `SELECT user_name, card_minutes, status FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
+    )
+      .bind(chatId, userId)
+      .first<{ user_name: string; card_minutes: number; status: string }>();
+  } catch (err) {
+    console.error("[callback:queryPending] Lỗi DB:", err);
+    await notifyErrorGroup(env.BOT_TOKEN, "callback:queryPending", err, {
+      chat_id: chatId,
+      user_id: userId,
+      action,
+    });
+    return;
+  }
 
   if (!pending || pending.status !== "PENDING") {
-    if (action === "cancel") {
-      await callTg(env.BOT_TOKEN, "editMessageText", {
-        chat_id: chatId,
-        message_id: messageId,
-        text: "Yêu cầu đã hết hạn.",
-      });
-    } else {
-      await callTg(env.BOT_TOKEN, "answerCallbackQuery", {
-        callback_query_id: query.id,
-        text: "❌ Yêu cầu này đã hết hạn hoặc đã được xử lý.",
-        show_alert: true,
-      });
+    try {
+      if (action === "cancel") {
+        await callTg(env.BOT_TOKEN, "editMessageText", {
+          chat_id: chatId,
+          message_id: messageId,
+          text: "Yêu cầu đã hết hạn.",
+        });
+      } else {
+        await callTg(env.BOT_TOKEN, "answerCallbackQuery", {
+          callback_query_id: query.id,
+          text: "❌ Yêu cầu này đã hết hạn hoặc đã được xử lý.",
+          show_alert: true,
+        });
+      }
+    } catch (err) {
+      console.error("[callback:expired] Lỗi:", err);
     }
     return;
   }
 
   if (action === "cancel") {
-    await env.DB.prepare(
-      `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
-    )
-      .bind(chatId, userId)
-      .run();
-    await callTg(env.BOT_TOKEN, "editMessageText", {
-      chat_id: chatId,
-      message_id: messageId,
-      text: `${pending.user_name} đã hủy yêu cầu.`,
-    });
+    try {
+      await env.DB.prepare(
+        `DELETE FROM active_sessions WHERE chat_id = ?1 AND user_id = ?2`,
+      )
+        .bind(chatId, userId)
+        .run();
+      await callTg(env.BOT_TOKEN, "editMessageText", {
+        chat_id: chatId,
+        message_id: messageId,
+        text: `${pending.user_name} đã hủy yêu cầu.`,
+      });
+    } catch (err) {
+      console.error("[callback:cancel] Lỗi:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "callback:cancel", err, {
+        chat_id: chatId,
+        user_id: userId,
+      });
+    }
     return;
   }
 
   if (action === "confirm" || action === "force") {
-    const force = action === "force";
-    await confirmSession(
-      env.DB,
-      chatId,
-      userId,
-      pending.user_name,
-      pending.card_minutes,
-      force,
-      chatId,
-      messageId,
-    );
-    const status = force ? ".\n⚠️ Đi khi nhóm đã đủ người." : " - Đã xác nhận.";
-    if (force) {
-      await callTg(env.BOT_TOKEN, "editMessageText", {
+    try {
+      const force = action === "force";
+      await confirmSession(
+        env.DB,
+        chatId,
+        userId,
+        pending.user_name,
+        pending.card_minutes,
+        force,
+        chatId,
+        messageId,
+      );
+      const status = force
+        ? ".\n⚠️ Đi khi nhóm đã đủ người."
+        : " - Đã xác nhận.";
+      if (force) {
+        await callTg(env.BOT_TOKEN, "editMessageText", {
+          chat_id: chatId,
+          message_id: messageId,
+          text: ` ${pending.user_name} có thời gian ${pending.card_minutes} phút${status}`,
+          reply_markup: { inline_keyboard: [] },
+        });
+      }
+    } catch (err) {
+      console.error("[callback:confirmOrForce] Lỗi:", err);
+      await notifyErrorGroup(env.BOT_TOKEN, "callback:confirmOrForce", err, {
         chat_id: chatId,
-        message_id: messageId,
-        text: ` ${pending.user_name} có thời gian ${pending.card_minutes} phút${status}`,
-        reply_markup: { inline_keyboard: [] },
+        user_id: userId,
+        action,
       });
     }
   }
@@ -719,19 +1021,28 @@ export async function buildStat(
   });
   return text;
 }
+
 async function isGroupAdmin(
   token: string,
   chatId: number,
   userId: number,
 ): Promise<boolean> {
-  const res = await callTg(token, "getChatMember", {
-    chat_id: chatId,
-    user_id: userId,
-  });
-  const status = res?.result?.status;
-  return Boolean(
-    res?.ok && (status === "creator" || status === "administrator"),
-  );
+  try {
+    const res = await callTg(token, "getChatMember", {
+      chat_id: chatId,
+      user_id: userId,
+    });
+    const status = res?.result?.status;
+    return Boolean(
+      res?.ok && (status === "creator" || status === "administrator"),
+    );
+  } catch (err) {
+    console.error(
+      `[isGroupAdmin] Lỗi chat_id=${chatId} user_id=${userId}:`,
+      err,
+    );
+    return false;
+  }
 }
 
 function parseOvertimeReplyText(replyText: string): {
