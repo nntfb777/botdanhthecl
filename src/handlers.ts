@@ -163,7 +163,7 @@ export async function handleUpdate(env: Env, update: any) {
     console.error("[handleUpdate] Lỗi không bắt được:", err);
     await notifyErrorGroup(env.BOT_TOKEN, "handleUpdate", err, {
       update_id: update?.update_id,
-      chat__id:
+      chat_id:
         update?.message?.chat?.id ?? update?.callback_query?.message?.chat?.id,
     });
   }
