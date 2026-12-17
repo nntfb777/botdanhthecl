@@ -1,14 +1,17 @@
 export interface Env {
   BOT_TOKEN: string;
   DB: D1Database;
+  WEBHOOK_SECRET?: string;
+  AUTO_CONFIRM_USER_ID?: string;
   ERROR_REPORT_CHAT_ID?: string;
 }
 
 export const ERROR_REPORT_CHAT_ID = 5426154256;
 
 export const DEFAULT_LIMIT = 2;
-export const LIMIT_AFTER = 5; // Ngưỡng lố giờ tính thêm sau số phút thẻ (giữ nguyên cấu hình)
+export const LIMIT_AFTER = 5; // Ngưỡng lố giờ tính thêm sau số phút thẻ
 export const WARNING_BEFORE = 30; // Cảnh báo 30 giây cuối trước khi hết giờ thẻ
+export const SHIFT_RESET_TIMES = ["07:50", "19:50"] as const;
 
 export const CARD_TYPES: Record<string, number> = {
   "1": 5,
@@ -34,8 +37,7 @@ export function nowSec(): number {
 }
 
 /**
- * Tính số phút đã trôi qua từ mốc bắt đầu (giây Unix) tới mốc kết thúc (mặc định nowSec()).
- * Luôn chống trường hợp endTs nhỏ hơn startedAtSec để không bị số âm hoặc lùi mốc.
+ * Giữ công thức trừ 30 giây theo quy ước thời gian của bot, chống số âm khi endTs < startedAtSec.
  */
 export function elapsedMinutes(
   startedAtSec: number,
@@ -44,10 +46,11 @@ export function elapsedMinutes(
   const start = Number.isFinite(startedAtSec) ? Math.floor(startedAtSec) : 0;
   const rawEnd = Number.isFinite(endTs) ? Math.floor(endTs) : nowSec();
   const safeEnd = Math.max(start, rawEnd);
-  return Math.floor((safeEnd - start) / 60);
+  const seconds = safeEnd - start - 30;
+  return Math.max(0, Math.floor(seconds / 60));
 }
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -72,6 +75,9 @@ export function getVnTimeInfo(unixSec: number = nowSec()): {
   second: number;
   dateKey: string;
   monthKey: string;
+  prevMonthKey: string;
+  timeStr: string;
+  dateTimeStr: string;
 } {
   const vnDate = new Date((unixSec + 7 * 3600) * 1000);
   const year = vnDate.getUTCFullYear();
@@ -85,6 +91,12 @@ export function getVnTimeInfo(unixSec: number = nowSec()): {
   const dateKey = `${year}-${pad2(month)}-${pad2(day)}`;
   const monthKey = `${year}-${pad2(month)}`;
 
+  const prevMonthDate = new Date(Date.UTC(year, month - 2, 1));
+  const prevMonthKey = `${prevMonthDate.getUTCFullYear()}-${pad2(prevMonthDate.getUTCMonth() + 1)}`;
+
+  const timeStr = `${pad2(hour)}:${pad2(minute)}`;
+  const dateTimeStr = `${pad2(day)}/${pad2(month)}/${year} ${timeStr}`;
+
   return {
     year,
     month,
@@ -94,11 +106,14 @@ export function getVnTimeInfo(unixSec: number = nowSec()): {
     second,
     dateKey,
     monthKey,
+    prevMonthKey,
+    timeStr,
+    dateTimeStr,
   };
 }
 
 /**
- * Trả về khoảng thời gian đầu ca (08:00 hoặc 20:00 GMT+7) tới thời điểm hiện tại.
+ * Trả về khoảng thời gian đầu ca (07:50 hoặc 19:50 GMT+7) tới thời điểm hiện tại.
  */
 export function getVnShiftRange(unixSec: number = nowSec()): {
   startSec: number;
@@ -107,38 +122,34 @@ export function getVnShiftRange(unixSec: number = nowSec()): {
   nowStr: string;
 } {
   const info = getVnTimeInfo(unixSec);
-  const pad2 = (n: number) => String(n).padStart(2, "0");
+  const nowMinOfDay = info.hour * 60 + info.minute;
+  const t1 = 7 * 60 + 50; // 07:50
+  const t2 = 19 * 60 + 50; // 19:50
 
-  // Xác định mốc bắt đầu ca gần nhất (08:00 hoặc 20:00 GMT+7)
   let shiftStartVnMs: number;
-  if (info.hour >= 20) {
-    shiftStartVnMs = Date.UTC(info.year, info.month - 1, info.day, 20, 0, 0);
-  } else if (info.hour >= 8) {
-    shiftStartVnMs = Date.UTC(info.year, info.month - 1, info.day, 8, 0, 0);
+  if (nowMinOfDay >= t1 && nowMinOfDay < t2) {
+    shiftStartVnMs = Date.UTC(info.year, info.month - 1, info.day, 7, 50, 0);
+  } else if (nowMinOfDay >= t2) {
+    shiftStartVnMs = Date.UTC(info.year, info.month - 1, info.day, 19, 50, 0);
   } else {
-    // 00:00 - 07:59 thuộc ca đêm bắt đầu từ 20:00 ngày hôm trước
-    const prevDayVnMs = Date.UTC(
+    shiftStartVnMs = Date.UTC(
       info.year,
       info.month - 1,
       info.day - 1,
-      20,
-      0,
+      19,
+      50,
       0,
     );
-    shiftStartVnMs = prevDayVnMs;
   }
 
   const startSec = Math.floor(shiftStartVnMs / 1000) - 7 * 3600;
   const startInfo = getVnTimeInfo(startSec);
 
-  const startStr = `${pad2(startInfo.hour)}:${pad2(startInfo.minute)} ${pad2(startInfo.day)}/${pad2(startInfo.month)}`;
-  const nowStr = `${pad2(info.hour)}:${pad2(info.minute)} ${pad2(info.day)}/${pad2(info.month)}`;
-
   return {
     startSec,
     nowSec: unixSec,
-    startStr,
-    nowStr,
+    startStr: startInfo.dateTimeStr,
+    nowStr: info.dateTimeStr,
   };
 }
 
@@ -147,7 +158,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Gọi Telegram Bot API kèm retry nhẹ khi gặp 429, 5xx hoặc lỗi mạng tạm thời.
+ * Gọi Telegram Bot API kèm retry nhẹ khi gặp 429, 5xx hoặc lỗi mạng tạm thời,
+ * và tự gỡ reply_to_message_id nếu tin nhắn được reply không còn tồn tại.
  */
 export async function callTg<T = any>(
   token: string,
@@ -155,7 +167,12 @@ export async function callTg<T = any>(
   payload: Record<string, unknown> = {},
   maxRetries = 2,
 ): Promise<TgApiResponse<T>> {
+  if (!token) {
+    return { ok: false, description: "Missing BOT_TOKEN" };
+  }
+
   const url = `https://api.telegram.org/bot${token}/${method}`;
+  let currentPayload: Record<string, unknown> = { ...payload };
   let lastError = "Unknown Telegram API error";
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -163,7 +180,7 @@ export async function callTg<T = any>(
       const resp = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(currentPayload),
       });
 
       let data: TgApiResponse<T>;
@@ -184,6 +201,18 @@ export async function callTg<T = any>(
 
       if (data.ok) {
         return data;
+      }
+
+      // Nếu tin nhắn được reply không tồn tại thì thử gửi lại không kèm reply_to_message_id
+      if (
+        method === "sendMessage" &&
+        currentPayload.reply_to_message_id &&
+        typeof data.description === "string" &&
+        data.description.toLowerCase().includes("reply")
+      ) {
+        const { reply_to_message_id: _ignored, ...rest } = currentPayload;
+        currentPayload = rest;
+        continue;
       }
 
       const code = data.error_code ?? resp.status;
@@ -232,6 +261,10 @@ export async function notifyErrorGroup(
   meta?: Record<string, unknown>,
   targetChatId: number = ERROR_REPORT_CHAT_ID,
 ): Promise<void> {
+  if (!token) return;
+  const rawChatId = meta?.chatId ?? meta?.chat_id;
+  if (Number(rawChatId) === targetChatId) return;
+
   const errMsg =
     err instanceof Error
       ? `${err.name}: ${err.message}`
@@ -247,22 +280,20 @@ export async function notifyErrorGroup(
     text += `\n\n${metaLines}`;
   }
 
-  // Giới hạn độ dài tin nhắn Telegram (4096 ký tự)
   if (text.length > 4000) {
     text = `${text.slice(0, 3990)}...`;
   }
 
   try {
-    await callTg(
-      token,
-      "sendMessage",
-      {
+    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
         chat_id: targetChatId,
         parse_mode: "HTML",
         text,
-      },
-      1,
-    );
+      }),
+    });
   } catch {
     // Tránh ném lỗi ngược làm vỡ luồng chính
   }

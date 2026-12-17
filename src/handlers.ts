@@ -163,7 +163,7 @@ export async function handleUpdate(env: Env, update: any) {
     console.error("[handleUpdate] Lỗi không bắt được:", err);
     await notifyErrorGroup(env.BOT_TOKEN, "handleUpdate", err, {
       update_id: update?.update_id,
-      chat_id:
+      chat__id:
         update?.message?.chat?.id ?? update?.callback_query?.message?.chat?.id,
     });
   }
@@ -785,9 +785,25 @@ async function handleMessage(env: Env, msg: any) {
     return;
   }
 
-  // /set <số>
+  // /set <số> (chỉ admin nhóm mới được dùng)
   if (cmd === "set") {
     try {
+      const allowed = await isGroupAdmin(env.BOT_TOKEN, chatId, userId);
+      if (!allowed) {
+        await sendOrEnqueue(env, {
+          kind: "normal",
+          method: "sendMessage",
+          chatId,
+          userId,
+          payload: {
+            chat_id: chatId,
+            reply_to_message_id: msg.message_id,
+            text: "❌ Chỉ admin nhóm mới có thể sử dụng lệnh /set.",
+          },
+        });
+        return;
+      }
+
       const parts = String(msg.text).trim().split(/\s+/).slice(1);
       if (parts.length === 0) {
         await sendOrEnqueue(env, {

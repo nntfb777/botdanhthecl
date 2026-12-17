@@ -22,7 +22,7 @@ function computeNextDelaySec(attempts: number): number {
  * Thử gửi ngay 1 lần; nếu gặp lỗi tạm thời (không phải 403) thì đưa vào bảng tạm retry_queue
  * để xếp hàng xử lý mà không làm kẹt request/cron hiện tại.
  */
-export async function sendOrEnqueueRetry(
+export async function sendOrEnqueue(
   env: Env,
   params: {
     kind: RetryKind;
@@ -30,6 +30,7 @@ export async function sendOrEnqueueRetry(
     payload: Record<string, unknown>;
     chatId?: number | null;
     userId?: number | null;
+    customExpiresAt?: number;
   },
 ): Promise<{
   ok: boolean;
@@ -56,8 +57,21 @@ export async function sendOrEnqueueRetry(
   const now = nowSec();
   const ttlSec =
     params.kind === "warn_30s" ? WARN_30S_MAX_RETRY_SEC : NORMAL_MAX_RETRY_SEC;
-  const expiresAt = now + ttlSec;
-  const nextRetryAt = now + computeNextDelaySec(0);
+  const expiresAt =
+    typeof params.customExpiresAt === "number"
+      ? Math.min(now + ttlSec, params.customExpiresAt)
+      : now + ttlSec;
+
+  if (expiresAt <= now) {
+    return {
+      ok: false,
+      queued: false,
+      error_code: res.error_code,
+      description: res.description,
+    };
+  }
+
+  const nextRetryAt = Math.min(expiresAt, now + computeNextDelaySec(0));
 
   try {
     await env.DB.prepare(
