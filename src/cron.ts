@@ -211,11 +211,13 @@ async function scanOvertimeAndPending(env: Env) {
       const limit = u.card_minutes + LIMIT_AFTER;
       const targetChatId = u.reply_chat_id ?? u.chat_id;
 
-      // Cảnh báo trước mốc elapsed nhảy sang mức kế tiếp ít nhất 20 giây (và chưa vượt limit)
-      const nextElapsedSec = u.started_at + 30 + (elapsed + 1) * 60;
-      const warnAtSec = nextElapsedSec - 20;
+      // Cảnh báo 1 lần trước mốc hết thẻ (nới cửa sổ để không trượt qua nhịp cron 1 phút)
+      const elapsedSec = Math.max(0, ts - u.started_at);
+      const cardSec = u.card_minutes * 60;
+      const warnLeadSec = Math.max(20, Math.round(WARNING_BEFORE * 60));
+      const warnAtSec = Math.max(0, cardSec - warnLeadSec);
 
-      if (u.warned === 0 && elapsed <= limit && ts >= warnAtSec) {
+      if (u.warned === 0 && elapsedSec >= warnAtSec && elapsed <= limit) {
         await env.DB.prepare(
           `UPDATE active_sessions
            SET warned = 1
@@ -235,7 +237,7 @@ async function scanOvertimeAndPending(env: Env) {
               ? { reply_to_message_id: u.reply_message_id }
               : {}),
             parse_mode: "HTML",
-            text: `${mentionHtml(u.user_id, u.user_name)} còn khoảng ${Math.max(20, nextElapsedSec - ts)} giây nữa sẽ lố giờ.\nNhớ đánh thẻ /ok nhé.`,
+            text: `${mentionHtml(u.user_id, u.user_name)} còn 30 giây nữa sẽ lố giờ.\nNhớ đánh thẻ /ok nhé.`,
           },
         });
 
