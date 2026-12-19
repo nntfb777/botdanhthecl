@@ -237,7 +237,7 @@ async function scanOvertimeAndPending(env: Env) {
               ? { reply_to_message_id: u.reply_message_id }
               : {}),
             parse_mode: "HTML",
-            text: `${mentionHtml(u.user_id, u.user_name)} còn 30 giây nữa sẽ lố giờ.\nNhớ đánh thẻ /ok nhé.`,
+            text: `${mentionHtml(u.user_id, u.user_name)} còn ${u.card_minutes * 60 + 89} giây nữa sẽ lố giờ.\nNhớ đánh thẻ /ok nhé.`,
           },
         });
 
