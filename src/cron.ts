@@ -215,7 +215,7 @@ async function scanOvertimeAndPending(env: Env) {
       const elapsedSec = Math.max(0, ts - u.started_at);
       const cardSec = u.card_minutes * 60;
       const warnLeadSec = Math.max(20, Math.round(WARNING_BEFORE));
-      const warnAtSec = Math.max(0, cardSec - warnLeadSec + 30);
+      const warnAtSec = Math.max(0, cardSec - warnLeadSec + 45);
 
       if (u.warned === 0 && elapsedSec >= warnAtSec && elapsed <= limit) {
         await env.DB.prepare(
