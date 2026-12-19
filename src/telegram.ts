@@ -11,7 +11,7 @@ export const CARD_TYPES: Record<string, number> = {
   "3": 30,
 };
 
-export const WARNING_BEFORE = 0.5;
+export const WARNING_BEFORE = 30;
 export const LIMIT_AFTER = 5;
 export const DEFAULT_LIMIT = 2;
 export const SHIFT_RESET_TIMES = ["07:50", "19:50"] as const;
